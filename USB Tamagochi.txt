@@ -1,0 +1,17 @@
+Project Name: USB Tamagochi Keychain
+Purpose: A pocketsized keychain virtual pet toy accesory that will have a and microSD memory built inside. The pet will be fed files that will be contained inside it's own memory, the more its full in memor the chunkier the pet will get.
+Ideas:
+-The pet can have both an entrance and usb port next to each other so they can link and share files between each other.
+-The pets will have hearts popping around them during the linking process.
+-During linking the files inside the send part will be sent and inbox will get the files of the partner.
+-You might see folders in the screen when mantain press main button go to folders or pet. When one tap select.
+
+Components:
+-TP4056  --> lithium-ion/LiPo battery charger integrated circuit
+-0.96-inch IPS TFT LCD (ST7735)  --> LCD screen
+-XIAO RP2040  --> microcontroller
+-PN532 / Magnetic Pogo Pins --> side interconnecting for bump sharing
+-USB-A --> for main connection to PC
+
+
+Links for stuff needed:
