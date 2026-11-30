@@ -3,14 +3,10 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Fonts/TomThumb.h>
-#include <string>
 #include "hardware/rtc.h"
 #include "pico/util/datetime.h"
 #include <SPI.h>
 #include <SD.h>
-
-cccccc
-using namespace std;
 
 #define S_WIDTH 128
 #define S_HEIGHT 64
@@ -19,14 +15,15 @@ using namespace std;
 #define OLED_RESET -1
 #define SCREEN_ADDRESS 0x3C
 
-///stuff changed
-#define SD_PIN D3
-#define buzzer D6
-#define left D1
-#define choose D2
-#define right D0
+// Pins (Seeed XIAO RP2040)
+#define SD_PIN    D3
+#define BUZZER    D6
+#define BTN_LEFT  D1
+#define BTN_OK    D2
+#define BTN_RIGHT D0
 
 volatile bool setupDone = false;
+volatile bool sdReady = false;   // false when no card / unformatted card. Only core 1 touches SD after setup.
 
 
 Adafruit_SSD1306 display(S_WIDTH, S_HEIGHT, &Wire, OLED_RESET);
@@ -251,87 +248,115 @@ const unsigned char** epd_bitmap_allselect_all[2] = {
 
 
 
-
 void beep(unsigned int freq, unsigned long durationMs) {
-  tone(buzzer, freq, durationMs);
+  tone(BUZZER, freq, durationMs);
   delay(durationMs);
-  noTone(buzzer);
-
+  noTone(BUZZER);
 }
 
 void butDelay(uint8_t key){
   while (digitalRead(key) == LOW) { delay(10); } // Debounce release
-    delay(50);
+  delay(50);
 }
 
 void chooseHoldChecker(bool& check){
   unsigned long start = millis();
-  while(digitalRead(choose)== LOW){
-    
-          if(millis()-start>=2000){
-            
-            check = true;
-            break;
-        }
+  while(digitalRead(BTN_OK) == LOW){
+    if(millis() - start >= 2000){
+      check = true;
+      break;
+    }
   }
+}
 
+// Steps c by delta inside [lo, hi], wrapping around at the ends.
+char cycleChar(char c, int delta, char lo, char hi){
+  int range = hi - lo + 1;
+  int v = (c - lo + delta) % range;
+  if (v < 0) v += range;
+  return (char)(lo + v);
 }
 
 void drawSelectionCursor(int petX) {
-  const int starX = petX;
-  const int starY = 15; //!!!!!!
+  const int starY = 15;
 
-  // Clear only the bottom indicator bar (Y: 52 to 64)
+  // Clear the row of stars above the pets
   display.fillRect(1, starY, S_WIDTH-2, 8, SSD1306_BLACK);
 
+  display.setFont();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-
-  // Draw '*' only under the active pet (0, 1, or 2)
-  display.setCursor(starX, starY);
+  display.setCursor(petX, starY);
   display.print("*");
 }
 
- 
 
-
-
-
-
-
-void melodicPrint(const char* ptr, int startX, int startY, int font){
-  //font0 = tiny , font1= normal
+/*
+  Prints text one letter at a time with a beep.
+  (startX, startY) is the TOP-LEFT corner of the first line for both fonts
+  (custom GFX fonts like TomThumb normally use the baseline, this hides that difference).
+  Long text wraps at word boundaries so it never leaves the screen.
+  Returns the Y position just below the last printed line.
+  font 0 = tiny (TomThumb), font 1 = normal
+*/
+int melodicPrint(const char* ptr, int startX, int startY, int font){
   if(font == 0){
-    display.setFont(&TomThumb); 
+    display.setFont(&TomThumb);
   }
-  else if(font == 1){
+  else{
+    font = 1;
     display.setFont();
-
   }
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
 
-  const int fontX[2] = {4,6}; // I also took the right spacing gap of 1px into account
+  const int fontX[2] = {4,6};     // includes the 1px gap on the right
   const int fontY[2] = {6,8};
-  int Xsize = 0;
-  int Ysize = 0;
-  
-  while (*ptr != '\0'){
-    char currentLetter = *ptr; //!!!!!
-    display.fillRect(startX+ Xsize, startY, fontX[font], fontY[font], SSD1306_BLACK);
-    display.setCursor(startX + Xsize, startY);
-    Xsize += fontX[font];
-    Ysize = fontY[font];
+  const int baseline[2] = {5,0};  // cursor offset from the top of the line
+  const int lineStep = fontY[font] + 1;
+  const int maxX = S_WIDTH - 2;   // stay inside the 1px border
 
+  const char* start = ptr;
+  int x = startX;
+  int y = startY;
+
+  while (*ptr != '\0'){
+    char currentLetter = *ptr;
+
+    // At the start of a word: if the whole word won't fit on this line, go to the next one.
+    if(currentLetter != ' ' && (ptr == start || *(ptr-1) == ' ')){
+      int wordLen = 0;
+      while(ptr[wordLen] != '\0' && ptr[wordLen] != ' ') wordLen++;
+      if(x > startX && x + wordLen*fontX[font] > maxX){
+        x = startX;
+        y += lineStep;
+      }
+    }
+    // A single word longer than the line gets broken.
+    if(x + fontX[font] > maxX){
+      x = startX;
+      y += lineStep;
+    }
+    // Don't start a wrapped line with a space.
+    if(currentLetter == ' ' && x == startX && ptr != start){
+      ptr++;
+      continue;
+    }
+
+    display.fillRect(x, y, fontX[font], fontY[font], SSD1306_BLACK);
+    display.setCursor(x, y + baseline[font]);
     display.print(currentLetter);
     display.display();
     beep(480 + currentLetter*20, 15);
     delay(15);
-    ptr++;
 
+    x += fontX[font];
+    ptr++;
   }
-  //need to also implement when a text is so large that it doesnt enter the screen.
-  //so it will take the lenght of screen and calculate when it needs to go down
-  //and will go setCursor -y - 1 so it goes down a column and continu basically
-   display.setFont();
+
+  display.setFont();
+  return y + lineStep;
 }
 
 
@@ -353,6 +378,12 @@ void sceneMelody(){
   beep(1220,100);
 }
 
+void errorBeep(){
+  beep(300, 150);
+  delay(50);
+  beep(200, 250);
+}
+
 void playHarryPotter() {
   // Each entry: {frequency_in_hz, duration_in_ms}
   const uint16_t notes[][2] = {
@@ -364,9 +395,9 @@ void playHarryPotter() {
   };
 
   for (size_t i = 0; i < sizeof(notes) / sizeof(notes[0]); i++) {
-    tone(buzzer, notes[i][0], notes[i][1]);
+    tone(BUZZER, notes[i][0], notes[i][1]);
     delay(notes[i][1] * 1.1); // Small gap between notes for clean articulation
-    noTone(buzzer);
+    noTone(BUZZER);
   }
 }
 
@@ -396,9 +427,9 @@ void playMegalovania() {
   };
 
   for (size_t i = 0; i < sizeof(notes) / sizeof(notes[0]); i++) {
-    tone(buzzer, notes[i][0], notes[i][1]);
+    tone(BUZZER, notes[i][0], notes[i][1]);
     delay(notes[i][1] * 1.15); // Clean separation between consecutive notes
-    noTone(buzzer);
+    noTone(BUZZER);
   }
 }
 
@@ -406,249 +437,245 @@ void playMegalovania() {
 
 void welcome(){
   display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  melodicPrint("Welcome to PETdisk.", 2,10, 0);
-  melodicPrint("Be ready to play with your own pet", 2,17, 0);
-  melodicPrint("while using your smart memory stick.", 2,23, 0);
+  display.display();
+  int y = melodicPrint("Welcome to PETdisk.", 2, 4, 0);
+  y = melodicPrint("Be ready to play with your own pet", 2, y + 3, 0);
+  melodicPrint("while using your smart memory stick.", 2, y, 0);
   delay(4000);
 }
 
 
-void updateDisplay(const char* statusText) {
+// Name screen. editIdx = letter currently being edited (underlined), -1 for none.
+void updateDisplay(const char* name, int editIdx) {
+  const int nameX = 3;
+  const int nameY = HIGHT_CENTER + 5;
+
   display.clearDisplay();
   display.drawRect(0, 0, S_WIDTH, S_HEIGHT, SSD1306_WHITE);
+  display.setFont();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(3, HIGHT_CENTER-5);
-  display.println("PetDisk Name:");
-  display.println(statusText);
+  display.setCursor(nameX, HIGHT_CENTER-5);
+  display.print("PetDisk Name:");
+  display.setCursor(nameX, nameY);
+  display.print(name);
+  if(editIdx >= 0){
+    display.drawFastHLine(nameX + editIdx*6, nameY + 9, 5, SSD1306_WHITE);
+  }
   display.display();
 }
 
+// 3 letters, A-Z. Left/right change the underlined letter, OK goes to the next one.
 void nameSelect(char* name){
-  bool done = false;
-  updateDisplay(name);
-  melStart();
+  const int NAME_LEN = 3;
   int choosen = 0;
+  updateDisplay(name, choosen);
+  melStart();
 
-  while (!done){
-    if(digitalRead(left) == LOW){
+  while (choosen < NAME_LEN){
+    if(digitalRead(BTN_LEFT) == LOW){
       beep(1200,80);
-      
-      name[choosen] -= 1;
-      updateDisplay(name);
-      butDelay(left);
-
+      name[choosen] = cycleChar(name[choosen], -1, 'A', 'Z');
+      updateDisplay(name, choosen);
+      butDelay(BTN_LEFT);
     }
-    if(digitalRead(right) == LOW){
+    if(digitalRead(BTN_RIGHT) == LOW){
       beep(2400, 80);
-      
-      name [choosen] += 1;
-      updateDisplay(name);
-      butDelay(right);
-
-    }     
-    
-    if(digitalRead(choose) == LOW){
+      name[choosen] = cycleChar(name[choosen], +1, 'A', 'Z');
+      updateDisplay(name, choosen);
+      butDelay(BTN_RIGHT);
+    }
+    if(digitalRead(BTN_OK) == LOW){
       melStart();
       choosen += 1;
-      updateDisplay(name);
-      butDelay(choose);
+      updateDisplay(name, choosen < NAME_LEN ? choosen : -1);
+      butDelay(BTN_OK);
     }
-    if(choosen == 3){done = true;}
-
   }
 }
 
 
+int daysInMonth(int month, int year){
+  static const int days[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  if(month < 1 || month > 12) return 0;
+  if(month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) return 29;
+  return days[month-1];
+}
 
-void initDate(const char* message, const char symbol,  int& day_hour, int& month_min){
-  //I will use same function for day month and clock
-  bool done = false;
+const int CLOCK_YEAR = 2026; // the RTC has no battery backup, the year is fixed for now
+
+void drawDateValue(const char* digits, char symbol, int editIdx, int valueX, int valueY){
+  display.fillRect(valueX, valueY, 6*5, 11, SSD1306_BLACK);
+  display.setFont();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(valueX, valueY);
+  display.print(digits[0]);
+  display.print(digits[1]);
+  display.print(symbol);
+  display.print(digits[2]);
+  display.print(digits[3]);
+  // underline the digit being edited (skip the separator column)
+  int col = (editIdx < 2) ? editIdx : editIdx + 1;
+  display.drawFastHLine(valueX + col*6, valueY + 9, 5, SSD1306_WHITE);
+  display.display();
+}
+
+/*
+  Asks for two 2-digit numbers: DD/MM when isTime is false, hh:mm when isTime is true.
+  Left/right change the underlined digit (0-9, wraps), OK moves to the next digit.
+  After the last digit the value is checked; if it isn't a real date/time the user starts over.
+*/
+void initDate(const char* message, const char symbol, int& day_hour, int& month_min, bool isTime){
   display.clearDisplay();
   display.drawRect(0, 0, S_WIDTH, S_HEIGHT, SSD1306_WHITE);
   display.display();
-  melodicPrint(message,5,8,0);
-  display.setCursor(WIDTH_CENTER- 6*5, HIGHT_CENTER);
-  char day[3] = {'0', '0', '\0'};
-  char month[3] = {'0', '0', '\0'};
+  melodicPrint(message, 5, 4, 0);
 
+  const int valueX = WIDTH_CENTER - (6*5)/2;
+  const int valueY = HIGHT_CENTER;
+  const int errorY = HIGHT_CENTER + 14;
 
-  display.print(day);
-  display.print(symbol);
-  display.print(month);
+  // starts at 01/01 for dates, 00:00 for time
+  char digits[4] = {'0', isTime ? '0' : '1', '0', isTime ? '0' : '1'};
+  int editIdx = 0;
+  bool done = false;
 
+  drawDateValue(digits, symbol, editIdx, valueX, valueY);
 
-  display.display();
-
-  int presses = 0;
   while (!done){
-
-    if(digitalRead(left)== LOW){
+    if(digitalRead(BTN_LEFT) == LOW){
       beep(1200,80);
-      if(presses < 2){
-        day[presses] --;
-      }
-      else if (presses ==2){presses ++;}
-      else{
-        month[presses-3] --;
-      }
-      display.fillRect(WIDTH_CENTER- 6*5, HIGHT_CENTER, 6*5, 8, SSD1306_BLACK);
-      display.setTextSize(1);
-      display.setTextColor(SSD1306_WHITE);
-      display.setCursor(WIDTH_CENTER- 6*5, HIGHT_CENTER);
-      display.print(day);
-      display.print(symbol);
-      display.print(month);
-
-      display.display();
-
-
-      butDelay(left);
+      digits[editIdx] = cycleChar(digits[editIdx], -1, '0', '9');
+      display.fillRect(1, errorY, S_WIDTH-2, 8, SSD1306_BLACK);
+      drawDateValue(digits, symbol, editIdx, valueX, valueY);
+      butDelay(BTN_LEFT);
     }
-    if(digitalRead(right)== LOW){
+    if(digitalRead(BTN_RIGHT) == LOW){
       beep(2400,50);
-      if(presses < 2){
-        day[presses] ++;
-      }
-      else if (presses ==2){presses ++;}
-      else{
-        month[presses-3  ] ++;
-      }
-      display.fillRect(WIDTH_CENTER- 6*5, HIGHT_CENTER, 6*5, 8, SSD1306_BLACK);
-      display.setTextSize(1);
-      display.setTextColor(SSD1306_WHITE);
-      display.setCursor(WIDTH_CENTER- 6*5, HIGHT_CENTER);
-      display.print(day);
-      display.print(symbol);
-      display.print(month);
-
-      display.display();
-
-      butDelay(right);
-
-
+      digits[editIdx] = cycleChar(digits[editIdx], +1, '0', '9');
+      display.fillRect(1, errorY, S_WIDTH-2, 8, SSD1306_BLACK);
+      drawDateValue(digits, symbol, editIdx, valueX, valueY);
+      butDelay(BTN_RIGHT);
     }
-
-    if(digitalRead(choose)== LOW){
-      melStart();
-      butDelay(choose);
-     
-
-
-      if (presses==4){
-        done = true; 
+    if(digitalRead(BTN_OK) == LOW){
+      butDelay(BTN_OK);
+      if(editIdx < 3){
+        melStart();
+        editIdx++;
+        drawDateValue(digits, symbol, editIdx, valueX, valueY);
+        continue;
       }
-      presses++;
-    }
 
+      int first  = (digits[0]-'0')*10 + (digits[1]-'0');
+      int second = (digits[2]-'0')*10 + (digits[3]-'0');
+      bool valid;
+      if(isTime){
+        valid = (first <= 23) && (second <= 59);
+      } else {
+        valid = (second >= 1 && second <= 12) && (first >= 1 && first <= daysInMonth(second, CLOCK_YEAR));
+      }
+
+      if(valid){
+        melStart();
+        day_hour = first;
+        month_min = second;
+        done = true;
+      } else {
+        errorBeep();
+        display.fillRect(1, errorY, S_WIDTH-2, 8, SSD1306_BLACK);
+        display.setCursor(WIDTH_CENTER - (6*13)/2, errorY);
+        display.print(isTime ? "Invalid time!" : "Invalid date!");
+        editIdx = 0;
+        drawDateValue(digits, symbol, editIdx, valueX, valueY);
+      }
+    }
   }
-
-  //where we transform the strings to integer to return back numbers
-  day_hour = atoi(day);
-  month_min = atoi(month);
-
-
 }
 
 
 
 
 
-void petSelect(char* name, int& pet){
+void petSelect(const char* name, int& pet){
   bool done= false;
   display.clearDisplay();
   display.drawRect(0, 0, S_WIDTH, S_HEIGHT, SSD1306_WHITE);
-  
+
   const int petWidth = 32;
   const int petHeight = 32;
 
   int petX[2] = {
-  static_cast<int>(WIDTH_CENTER - (petWidth)-15),
-  static_cast<int>(WIDTH_CENTER + 5)
-};
+    static_cast<int>(WIDTH_CENTER - (petWidth)-15),
+    static_cast<int>(WIDTH_CENTER + 5)
+  };
   const int petY = petHeight-5;
+  const int starOffset = petWidth/2 - 3; // star centered over the pet
 
+  display.setFont();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(10,2);
   display.print("Who will ");
   display.print(name);
   display.println(" be?");
-    
-  const unsigned long FRAME_INTERVAL = 150; 
+
+  drawSelectionCursor(petX[pet] + starOffset);
+
+  const unsigned long FRAME_INTERVAL = 150;
   unsigned long lastFrameTime = 0;
   int currentFrame[2] = {0,0};
   const int TOTAL_FRAMES[2] = {epd_bitmap_sselect_LEN ,epd_bitmap_cselect_LEN};
-  
+
   while (!done){
     unsigned long currentTime= millis();
 
-    if(digitalRead(left)== LOW){
+    if(digitalRead(BTN_LEFT)== LOW){
       beep(2400,120);
       beep(1200,80);
-      if(pet<1){
-        pet =1 ;
-      }
-      else{pet = 0;}
-      drawSelectionCursor(petX[pet]);
-      butDelay(left);
-      
-
+      pet = (pet < 1) ? 1 : 0;
+      drawSelectionCursor(petX[pet] + starOffset);
+      butDelay(BTN_LEFT);
     }
-    if(digitalRead(right)== LOW){
+    if(digitalRead(BTN_RIGHT)== LOW){
       beep(1200,80);
       beep(2400,120);
-      if(pet>0){
-        pet= 0;
-      }
-      else{pet = 1;}
-      drawSelectionCursor(petX[pet]);
-      butDelay(right);
-      
-
+      pet = (pet > 0) ? 0 : 1;
+      drawSelectionCursor(petX[pet] + starOffset);
+      butDelay(BTN_RIGHT);
     }
-    
+
     if (currentTime - lastFrameTime >= FRAME_INTERVAL) {
       lastFrameTime = currentTime; // Reset timer milestone
-      
+
       // Advance to next frame
       for(int i=0 ; i<2; i++){
         currentFrame[i] = (currentFrame[i] + 1) % TOTAL_FRAMES[i];
         display.fillRect(petX[i], petY, petWidth, petHeight, SSD1306_BLACK);
         display.drawBitmap(petX[i], petY, epd_bitmap_allselect_all[i][currentFrame[i]], petWidth, petHeight, SSD1306_WHITE);
-        
       }
       display.display();
     }
 
-    if(digitalRead(choose)== LOW){
+    if(digitalRead(BTN_OK)== LOW){
       //chosen pet
-      butDelay(choose);
-      string petMsg;
-      if(pet == 0){
-        petMsg = "You choosed the slime";
-      }
-      else if (pet == 1){
-        petMsg = "You choosed the cat";
-      }
+      butDelay(BTN_OK);
+      const char* petMsg = (pet == 0) ? "You chose the slime!" : "You chose the cat!";
       melStart();
-      melodicPrint(petMsg.c_str(), 5, 16, 0); //char* ptr, int startX, int startY, int font
+      display.fillRect(1, 12, S_WIDTH-2, 13, SSD1306_BLACK); // remove the star row
+      melodicPrint(petMsg, 5, 15, 0);
       done = true;
     }
-    
-    
   }
-
-
 }
 
-void startClock(int curr_min ,int curr_hour,int born_day,int born_month){
+// Starts the RP2040 RTC. Values must already be valid (initDate checks them),
+// otherwise rtc_set_datetime() refuses them and the clock never runs.
+bool startClock(int curr_min ,int curr_hour,int born_day,int born_month){
   rtc_init();
 
   datetime_t t = {
-    .year= 2026,
+    .year= CLOCK_YEAR,
     .month= (int8_t)born_month,
     .day= (int8_t)born_day,
     .dotw = 0,
@@ -657,7 +684,7 @@ void startClock(int curr_min ,int curr_hour,int born_day,int born_month){
     .sec= 0
   };
 
-  rtc_set_datetime(&t);
+  return rtc_set_datetime(&t);
 }
 
 
@@ -671,35 +698,36 @@ void printTwoDigits(int number) {
 volatile unsigned int scene= 0;
 volatile bool triggerDisplay = false;
 
-volatile bool navUp = false; //
-volatile bool navDown = false; ///
-volatile bool navSelect = false;  ///
+volatile bool navUp = false;
+volatile bool navDown = false;
+volatile bool navSelect = false;
 
 
 void displayClock(){
-
   datetime_t now;
   rtc_get_datetime(&now);
-  const int clockX = S_WIDTH - 22; // Top-right corner
-  const int clockY = 6;
+  const int clockW = 5*4;           // "hh:mm" in TomThumb
+  const int clockX = S_WIDTH - clockW - 2; // Top-right corner
+  const int clockY = 2;             // top of the text
 
-  display.fillRect(clockX, clockY, 22, 7, SSD1306_BLACK);
+  // TomThumb is drawn from its baseline (top + 5) and doesn't paint a background,
+  // so the old digits have to be erased first.
+  display.fillRect(clockX, clockY, clockW, 6, SSD1306_BLACK);
   display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
-  display.setCursor(clockX,clockY);
+  display.setTextColor(SSD1306_WHITE);
   display.setFont(&TomThumb);
+  display.setCursor(clockX, clockY + 5);
 
   printTwoDigits(now.hour);
   display.print(':');
   printTwoDigits(now.min);
   display.setFont();
-  
-  
 }
 
 /*********************************** */
 #define MAX_SD_ITEMS 32
 #define VISIBLE_LINES 4
+#define CHARS_PER_LINE 21   // (128 - 2px margin) / 6px per char
 
 struct DirEntry {
   String name;
@@ -712,10 +740,23 @@ int cursorIdx = 0;
 int scrollTop = 0;
 String currentPath = "/";
 
+// Hidden files and the folders Windows/macOS put on every card
+bool isHiddenEntry(const String& name){
+  return name.startsWith(".") || name == "System Volume Information";
+}
+
+// Cuts text that is too long and marks it with '~'
+String fitText(const String& text, unsigned int maxChars){
+  if(text.length() <= maxChars) return text;
+  return text.substring(0, maxChars - 1) + "~";
+}
+
 void loadSDDirectory(String path) {
   itemCount = 0;
   cursorIdx = 0;
   scrollTop = 0;
+
+  if (!sdReady) return;
 
   if (path != "/") {
     dirList[itemCount].name = "..";
@@ -730,9 +771,12 @@ void loadSDDirectory(String path) {
     File entry = dir.openNextFile();
     if (!entry) break;
 
-    dirList[itemCount].name = String(entry.name());
-    dirList[itemCount].isDir = entry.isDirectory();
-    itemCount++;
+    String entryName = String(entry.name());
+    if (!isHiddenEntry(entryName)) {
+      dirList[itemCount].name = entryName;
+      dirList[itemCount].isDir = entry.isDirectory();
+      itemCount++;
+    }
     entry.close();
   }
   dir.close();
@@ -743,10 +787,26 @@ void drawExplorerList() {
   display.setFont();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
 
+  if (!sdReady) {
+    display.setCursor(4, 20);
+    display.println("No SD card found");
+    display.setCursor(4, 34);
+    display.println("Hold OK to go back");
+    display.display();
+    return;
+  }
+
+  // Path line: keep the end of the path visible when it is too long
+  const unsigned int pathChars = CHARS_PER_LINE - 6; // after "Path: "
+  String shownPath = currentPath;
+  if (shownPath.length() > pathChars) {
+    shownPath = "~" + shownPath.substring(shownPath.length() - (pathChars - 1));
+  }
   display.setCursor(0, 0);
   display.print("Path: ");
-  display.println(currentPath);
+  display.print(shownPath);
   display.drawLine(0, 10, S_WIDTH, 10, SSD1306_WHITE);
 
   if (itemCount == 0) {
@@ -767,10 +827,10 @@ void drawExplorerList() {
 
     if (dirList[idx].isDir && dirList[idx].name != "..") {
       display.print("[");
-      display.print(dirList[idx].name);
+      display.print(fitText(dirList[idx].name, CHARS_PER_LINE - 4));
       display.print("]");
     } else {
-      display.print(dirList[idx].name);
+      display.print(fitText(dirList[idx].name, CHARS_PER_LINE - 2));
     }
   }
   display.display();
@@ -795,6 +855,7 @@ void readAndPrintSDFile(String filePath) {
     f.close();
   }
   display.display();
+  display.setTextWrap(false);
 
   navUp = false; navDown = false; navSelect = false;
   while (scene == 1 && !navSelect && !navUp && !navDown) {
@@ -804,6 +865,11 @@ void readAndPrintSDFile(String filePath) {
 }
 
 void fileDisplay() {
+  // Card may have been inserted (or formatted) after boot: try again
+  if (!sdReady) {
+    sdReady = SD.begin(SD_PIN);
+  }
+
   currentPath = "/";
   loadSDDirectory(currentPath);
   drawExplorerList();
@@ -872,10 +938,10 @@ void refresh(){
   }
 }
 
-void renderScreen(unsigned int scene){
+void renderScreen(unsigned int currentScene){
   refresh();
-  
-  if(scene== 0){
+
+  if(currentScene == 0){
     displayClock();
     //batteryDisplay();
     //petDisplay();
@@ -883,144 +949,120 @@ void renderScreen(unsigned int scene){
     display.display();
   }
   else{
-    fileDisplay();
-
+    fileDisplay(); // blocks until the scene changes back
   }
 }
 
+// Runs on core 0. Only reads buttons, plays sounds and sets flags;
+// all drawing and SD access happen on core 1.
 void inputListen(){
 
-  ////
-  if (scene== 0){
-  if(digitalRead(left)== LOW){
+  if (scene == 0){
+    if(digitalRead(BTN_LEFT)== LOW){
       beep(2400,120);
       beep(1200,80);
-
-
-
-      
-
-
-      butDelay(left);
+      butDelay(BTN_LEFT);
     }
-    if(digitalRead(right)== LOW){
+    if(digitalRead(BTN_RIGHT)== LOW){
       beep(1200,80);
       beep(2400,120);
-
-
-
-
-      butDelay(right);
+      butDelay(BTN_RIGHT);
     }
-    
-    if(digitalRead(choose)== LOW){
-      
 
+    if(digitalRead(BTN_OK)== LOW){
       bool changer = false;
       chooseHoldChecker(changer);
       if(changer){
-        scene++;
+        // set the clear flag before switching so core 1 never draws on the old screen
         triggerDisplay = true;
+        scene = 1;
         sceneMelody();
-
-        butDelay(choose);
+        butDelay(BTN_OK);
       }
-      ////The pet choose
       else{
-        melStart();
         ////The pet choose
-        butDelay(choose);
-      }
-      
-    }
-  }
-
-  //////
-  else{
-    if(digitalRead(left)== LOW){
-        beep(2400,120);
-        beep(1200,80);
-
-        navUp = true;
-
-        butDelay(left);
-        
-
-      }
-      if(digitalRead(right)== LOW){
-        beep(1200,80);
-        beep(2400,120);
-
-        navDown = true;
-
-        butDelay(right);
-        
-
-      }
-      
-      if(digitalRead(choose)== LOW){
         melStart();
-
-        bool changer = false;
-        chooseHoldChecker(changer);
-        if(changer){
-          scene--;
-          sceneMelody();
-          triggerDisplay = true;
-          butDelay(choose);
-        }
-        
-        else{
-          ////The file directory choose
-          navSelect = true;
-          butDelay(choose);
-        }
-        
-        
+        butDelay(BTN_OK);
       }
     }
   }
-  ///////
+
+  else{
+    if(digitalRead(BTN_LEFT)== LOW){
+      beep(2400,120);
+      beep(1200,80);
+      navUp = true;
+      butDelay(BTN_LEFT);
+    }
+    if(digitalRead(BTN_RIGHT)== LOW){
+      beep(1200,80);
+      beep(2400,120);
+      navDown = true;
+      butDelay(BTN_RIGHT);
+    }
+
+    if(digitalRead(BTN_OK)== LOW){
+      bool changer = false;
+      chooseHoldChecker(changer);
+      if(changer){
+        triggerDisplay = true;
+        scene = 0;
+        sceneMelody();
+        butDelay(BTN_OK);
+      }
+      else{
+        ////The file directory choose
+        melStart();
+        navSelect = true;
+        butDelay(BTN_OK);
+      }
+    }
+  }
+}
 
 
 void setup() {
-  // Explicitly bind XIAO RP2040 I2C pins
-  char c1 = 'A';
-  char c2 = 'A';
-  char c3 = 'A';
-  char name [4];
-  name[0] = c1;
-  name[1] = c2;
-  name[2] = c3;
-  name[3] = '\0';
+  char name[4] = {'A', 'A', 'A', '\0'};
 
   int pet_opt = 0;
 
-  int born_month = 0;
-  int born_day = 0;
+  int born_month = 1;
+  int born_day = 1;
   int curr_hour = 0;
   int curr_min = 0;
 
+  pinMode(BTN_LEFT, INPUT_PULLUP);
+  pinMode(BTN_RIGHT, INPUT_PULLUP);
+  pinMode(BTN_OK, INPUT_PULLUP);
 
-  pinMode(left, INPUT_PULLUP);
-  pinMode(right, INPUT_PULLUP);
-  pinMode(choose, INPUT_PULLUP);
-
+  // XIAO RP2040 I2C pins
   Wire.setSDA(D4);
   Wire.setSCL(D5);
   Wire.begin();
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
-    while (1); // Halt if initialization fails
+    while (1); // Halt if initialization fails (nothing to show the error on)
   }
 
   SPI.setRX(D9);   // MISO
   SPI.setTX(D10);  // MOSI
   SPI.setSCK(D8);  // SCK
   SPI.begin();
-  
-  if (!SD.begin(SD_PIN)) {
-    while (true);
+
+  sdReady = SD.begin(SD_PIN);
+  if (!sdReady) {
+    // Keep going without the card; the file browser retries later.
+    display.clearDisplay();
+    display.setFont();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(4, 20);
+    display.println("No SD card found");
+    display.setCursor(4, 32);
+    display.println("(insert FAT32 card)");
+    display.display();
+    errorBeep();
+    delay(2500);
   }
 
   //pet select name will be on top of pet
@@ -1028,26 +1070,25 @@ void setup() {
   nameSelect(name);
   petSelect(name, pet_opt);
   delay(3000);
-  initDate("Enter the date its born.(DD/MM)", '/', born_day, born_month);
-  initDate("Enter the current time.(hh:mm)",':' ,curr_hour, curr_min);//it will ask time if it goes out of battery compared to others that are reached from memory.conf
+  initDate("Enter the date its born.(DD/MM)", '/', born_day, born_month, false);
+  initDate("Enter the current time.(hh:mm)",':' ,curr_hour, curr_min, true);//it will ask time if it goes out of battery compared to others that are reached from memory.conf
   startClock(curr_min ,curr_hour, born_day, born_month);
   //playMegalovania();
   delay(3000);
   display.clearDisplay();
-  
+  display.display();
 
   setupDone = true;
 }
 
 void setup1(){
-
   while(!setupDone){
     delay(100);
   }
 }
 
 
-const unsigned int fps = 50;
+const unsigned long FRAME_MS = 50; // time between frames (50ms = 20 fps)
 unsigned long lastFrameTime = 0;
 
 /*
@@ -1055,27 +1096,19 @@ unsigned long lastFrameTime = 0;
   Scene= 1 is the scene where you can see whats in the sd card you can go inside folders to search whats deeper;
 */
 
+// Core 0: controls
 void loop() {
-  
-
   inputListen();
-  
-
-
 }
 
-void loop1(){ 
+// Core 1: graphics
+void loop1(){
   unsigned long current = millis();
 
-
-  if( current - lastFrameTime>=fps){
+  if( current - lastFrameTime >= FRAME_MS){
     lastFrameTime = current;
 
     //updateLogic();
     renderScreen(scene);
-
   }
-
-
-
 }
